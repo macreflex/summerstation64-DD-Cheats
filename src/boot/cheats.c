@@ -200,6 +200,132 @@ static void cheats_update_cache (volatile void *start, volatile void *end) {
     inst_cache_hit_invalidate(start, (end - start));
 }
 
+/* F-Zero X Japanese rev0 + native Expansion Kit: stage-2 diagnostic.
+ * Activated ONLY by the single FF7E0000 64DD marker. All other lists use
+ * the existing Build #3 implementation. No cartridge/disk file writes.
+ * All addresses/signatures below are specific to the tested game pair.
+ */
+#define FZX_BOOT_GAME_ADDR 0x800BB540u
+#define FZX_DISK_ENTRY     0x806F2800u
+#define FZX_DISK_PREAMBLE  0x807467F0u
+#define FZX_DISK_EXCEPTION 0x80746800u
+#define FZX_STAGE2_STUB    0x807E0000u
+#define FZX_STAGE2_ENGINE  0x807E0100u
+
+static void fzx_emit_load32(uint32_t **p, unsigned reg, uint32_t value) {
+    *(*p)++ = I_LUI(reg, value >> 16);
+    *(*p)++ = I_ORI(reg, reg, value & 0xFFFFu);
+}
+
+static bool cheats_install_fzx_stage2(cic_type_t cic_type) {
+    if (cic_type != CIC_x106) return false;
+
+    uint32_t stub[128];
+    uint32_t *s = stub;
+    uint32_t *fail[5];
+    unsigned nfail = 0;
+
+    // LeoBootGame(a0): disk executable has already been read into RAM.
+    // Verify its entry and original four-instruction exception preamble.
+    fzx_emit_load32(&s, REG_T1, FZX_DISK_ENTRY);
+    fail[nfail++] = s++; *s++ = I_NOP();
+    fzx_emit_load32(&s, REG_T0, FZX_DISK_PREAMBLE);
+    const uint32_t expected[4] = {0x3C1A8074u, 0x275A6800u, 0x03400008u, 0u};
+    for (unsigned i = 0; i < 4; ++i) {
+        *s++ = I_LW(REG_T2, i * 4, REG_T0);
+        fzx_emit_load32(&s, REG_T1, expected[i]);
+        fail[nfail++] = s++; *s++ = I_NOP();
+    }
+    // osInitialize copies this preamble to its exception vectors. It will
+    // install the disk-specific hook itself, without a CPU watchpoint.
+    fzx_emit_load32(&s, REG_T1, I_J(FZX_STAGE2_ENGINE));
+    *s++ = I_SW(REG_T1, 0, REG_T0);
+    *s++ = I_SW(REG_ZERO, 4, REG_T0);
+    *s++ = I_CACHE(HIT_WRITE_BACK_D, 0, REG_T0);
+    *s++ = I_CACHE(HIT_INVALIDATE_I, 0, REG_T0);
+    *s++ = 0x0000000Fu; // sync
+
+    uint32_t *resume = s;
+    // Restore displaced instructions and continue original LeoBootGame.
+    *s++ = 0x3C07800Cu; // lui a3, 0x800c
+    *s++ = 0x24E7B67Cu; // addiu a3, a3, -0x4984
+    *s++ = I_J(FZX_BOOT_GAME_ADDR + 8);
+    *s++ = I_NOP();
+    for (unsigned i = 0; i < nfail; ++i) {
+        *fail[i] = I_BNE(i == 0 ? REG_A0 : REG_T2, REG_T1,
+                         resume - fail[i] - 1);
+    }
+    // Place disk exception hook at the next fixed, nonoverlapping address.
+    if ((size_t)(s - stub) > (FZX_STAGE2_ENGINE - FZX_STAGE2_STUB) / 4) return false;
+    while ((size_t)(s - stub) < (FZX_STAGE2_ENGINE - FZX_STAGE2_STUB) / 4) *s++ = I_NOP();
+
+    // Only refill player 1 in an active, human-controlled Grand Prix race.
+    // The original exception preamble used k0; the handler immediately
+    // overwrites k1. No application registers or FP registers are changed.
+    *s++ = I_LUI(REG_K0, 0x807A);
+    *s++ = I_LW(REG_K1, 0xA4B4, REG_K0); // gGameMode = 0x8079A4B4
+    *s++ = I_ANDI(REG_K1, REG_K1, 0x1F);
+    *s++ = I_ORI(REG_K0, REG_ZERO, 1); // GAMEMODE_GP_RACE
+    uint32_t *not_gp = s++; *s++ = I_NOP();
+    *s++ = I_LUI(REG_K0, 0x802D);
+    *s++ = I_LW(REG_K1, 0x2F24, REG_K0); // player 1 stateFlags
+    fzx_emit_load32(&s, REG_K0, 0x4A840000u); // active, CPU, retired, finished, crashed
+    *s++ = I_AND(REG_K1, REG_K1, REG_K0);
+    *s++ = I_LUI(REG_K0, 0x4000); // active only
+    uint32_t *not_active = s++; *s++ = I_NOP();
+    *s++ = I_LUI(REG_K0, 0x802D);
+    *s++ = I_LW(REG_K1, 0x314C, REG_K0); // maxEnergy bits
+    *s++ = I_SW(REG_K1, 0x3148, REG_K0); // energy bits
+    uint32_t *tail = s;
+    *s++ = I_LUI(REG_K0, 0x8074);
+    *s++ = I_J(FZX_DISK_EXCEPTION);
+    *s++ = I_ADDIU(REG_K0, REG_K0, 0x6800); // original preamble k0 value
+    *not_gp = I_BNE(REG_K1, REG_K0, tail - not_gp - 1);
+    *not_active = I_BNE(REG_K1, REG_K0, tail - not_active - 1);
+    size_t words = (size_t)(s - stub);
+
+    // Initial IPL3 patcher: install the handover hook only if the original
+    // Japanese cartridge instructions are exactly as expected. Keep t1
+    // intact: IPL3 uses it as the cartridge entry point.
+    io32_t *patcher_start = (io32_t *)PATCHER_ADDRESS;
+    uint32_t patch[512];
+    uint32_t *p = patch;
+    fzx_emit_load32(&p, REG_T3, FZX_BOOT_GAME_ADDR);
+    *p++ = I_LW(REG_T4, 0, REG_T3);
+    fzx_emit_load32(&p, REG_T5, 0x3C07800Cu);
+    uint32_t *wrong_cart1 = p++; *p++ = I_NOP();
+    *p++ = I_LW(REG_T4, 4, REG_T3);
+    fzx_emit_load32(&p, REG_T5, 0x24E7B67Cu);
+    uint32_t *wrong_cart2 = p++; *p++ = I_NOP();
+    fzx_emit_load32(&p, REG_T4, FZX_STAGE2_STUB);
+    for (size_t i = 0; i < words; ++i) {
+        fzx_emit_load32(&p, REG_T5, stub[i]);
+        *p++ = I_SW(REG_T5, i * 4, REG_T4);
+    }
+    for (size_t i = 0; i < words * 4; i += D_CACHE_LINE_SIZE) {
+        *p++ = I_CACHE(HIT_WRITE_BACK_D, i, REG_T4);
+        *p++ = I_CACHE(HIT_INVALIDATE_I, i, REG_T4);
+    }
+    fzx_emit_load32(&p, REG_T5, I_J(FZX_STAGE2_STUB));
+    *p++ = I_SW(REG_T5, 0, REG_T3);
+    *p++ = I_SW(REG_ZERO, 4, REG_T3);
+    *p++ = I_CACHE(HIT_WRITE_BACK_D, 0, REG_T3);
+    *p++ = I_CACHE(HIT_INVALIDATE_I, 0, REG_T3);
+    *p++ = 0x0000000Fu; // sync
+    uint32_t *return_to_cart = p;
+    *p++ = I_JR(REG_T1);
+    *p++ = I_NOP();
+    *wrong_cart1 = I_BNE(REG_T4, REG_T5, return_to_cart - wrong_cart1 - 1);
+    *wrong_cart2 = I_BNE(REG_T4, REG_T5, return_to_cart - wrong_cart2 - 1);
+
+    // No first-stage exception handler or watchpoint is installed.
+    // Patch IPL3 only after preparing the complete trampoline.
+    if (cheats_patch_ipl3(cic_type, patcher_start)) return false;
+    for (size_t i = 0; i < (size_t)(p - patch); ++i) patcher_start[i] = patch[i];
+    cheats_update_cache(patcher_start, patcher_start + (p - patch));
+    return true;
+}
+
 /**
  * @brief Install the cheat engine.
  * 
@@ -214,6 +340,12 @@ bool cheats_install (cic_type_t cic_type, uint32_t *cheat_list) {
             return false;
         }
         cheat_list = no_cheats;    // SummerStation64: the RetroAchievements experiment uses the engine alone (ra_hook.h)
+    }
+
+    // Build #4 opt-in: exact single stage-2 marker; no ordinary cheats.
+    if (cheat_list[0] == 0xFF7E0000u && cheat_list[1] == 0x64DDu &&
+        cheat_list[2] == 0 && cheat_list[3] == 0) {
+        return cheats_install_fzx_stage2(cic_type);
     }
 
     io32_t *engine_start = (io32_t *)(ENGINE_TEMPORARY_ADDRESS);
