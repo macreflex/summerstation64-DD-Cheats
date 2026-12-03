@@ -1,4 +1,7 @@
 #include "../cart_load.h"
+#include "../cheat_ready.h"
+#include "../datel_codes.h"
+#include <stdlib.h>
 #include "../disk_info.h"
 #include "boot/boot.h"
 #include "../sound.h"
@@ -419,7 +422,20 @@ static void load (menu_t *menu) {
             case ROM_TV_TYPE_MPAL: menu->boot_params->tv_type = BOOT_TV_TYPE_MPAL; break;
             default: menu->boot_params->tv_type = BOOT_TV_TYPE_PASSTHROUGH; break;
         }
+        // Experimental native 64DD cheat support
         menu->boot_params->cheat_list = NULL;
+        if (is_memory_expanded() && menu->load.rom_info.settings.cheats_enabled) {
+            cheat_ready_load(path_get(menu->load.rom_path));
+            uint32_t tmp_cheats[MAX_CHEAT_CODE_ARRAYLIST_SIZE];
+            size_t count = generate_enabled_cheats_array(get_cheat_codes(), tmp_cheats);
+            if (count > 2) {
+                uint32_t *cheats = malloc(count * sizeof(uint32_t));
+                if (cheats) {
+                    memcpy(cheats, tmp_cheats, count * sizeof(uint32_t));
+                    menu->boot_params->cheat_list = cheats;
+                }
+            }
+        }
         menu->boot_params->clear_rdram = false;
     } else {
         menu->boot_params->device_type = BOOT_DEVICE_TYPE_64DD;
