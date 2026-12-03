@@ -249,7 +249,7 @@ static bool cheats_install_fzx_stage2(cic_type_t cic_type) {
     // Restore displaced instructions and continue original LeoBootGame.
     *s++ = 0x3C07800Cu; // lui a3, 0x800c
     *s++ = 0x24E7B67Cu; // addiu a3, a3, -0x4984
-    *s++ = I_J(FZX_BOOT_GAME_ADDR + 8);
+    *s++ = I_J((FZX_BOOT_GAME_ADDR + 8));
     *s++ = I_NOP();
     for (unsigned i = 0; i < nfail; ++i) {
         *fail[i] = I_BNE(i == 0 ? REG_A0 : REG_T2, REG_T1,
