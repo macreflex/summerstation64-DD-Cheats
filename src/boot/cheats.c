@@ -239,7 +239,7 @@ static bool cheats_install_fzx_stage2(cic_type_t cic_type) {
     // osInitialize copies this preamble to its exception vectors. It will
     // install the disk-specific hook itself, without a CPU watchpoint.
     fzx_emit_load32(&s, REG_T1, I_J(FZX_STAGE2_ENGINE));
-    *s++ = I_NOP();
+    *s++ = 0x1000FFFFu; // Diagnostic: loop here if handover checks pass.
     *s++ = I_NOP();
     *s++ = I_CACHE(HIT_WRITE_BACK_D, 0, REG_T0);
     *s++ = I_CACHE(HIT_INVALIDATE_I, 0, REG_T0);
