@@ -228,11 +228,16 @@ bool cheats_install (cic_type_t cic_type, uint32_t *cheat_list) {
 
     io32_t *final_engine_address = cheats_get_engine_address(cheat_list);
 
+    // Diagnostic only: a lone FF7E0000 0000 entry selects a one-shot watchpoint.
+    // Let the second OS initialization replace the exception vector normally.
+    const bool diagnostic_one_shot = cheat_list[0] == 0xFF7E0000u &&
+        cheat_list[1] == 0 && cheat_list[2] == 0 && cheat_list[3] == 0;
+
     // Original watch exception handler code written by Jay Oster 'Parasyte'
     // https://github.com/parasyte/alt64/blob/master/utils.c#L1024-L1054
 
     uint32_t ori_placeholder_instruction = I_ORI(REG_ZERO, REG_K0, A_OFFSET(RELOCATED_EXCEPTION_HANDLER_ADDRESS));
-    uint32_t ori_placeholder_address = (uint32_t)(final_engine_address + 20);
+    uint32_t ori_placeholder_address = (uint32_t)(final_engine_address + (diagnostic_one_shot ? 21 : 20));
 
     // Load cause register
     *engine_p++ = I_MFC0(REG_K0, C0_REG_CAUSE);
@@ -245,7 +250,7 @@ bool cheats_install (cic_type_t cic_type, uint32_t *cheat_list) {
     // Check if watch exception occurred, if yes then proceed to relocate the game exception handler
     *engine_p++ = I_ANDI(REG_K0, REG_K0, CAUSE_EXC_CODE_MASK);
     *engine_p++ = I_ORI(REG_K1, REG_ZERO, CAUSE_EXC_CODE_WATCH);
-    *engine_p++ = I_BNE(REG_K0, REG_K1, 15); // Skips to after the 'eret' instruction
+    *engine_p++ = I_BNE(REG_K0, REG_K1, diagnostic_one_shot ? 16 : 15); // Skips to after the 'eret' instruction
 
     // Extract base register number from the store instruction
     *engine_p++ = I_MFC0(REG_K1, C0_REG_EPC);
@@ -266,6 +271,11 @@ bool cheats_install (cic_type_t cic_type, uint32_t *cheat_list) {
     // Force write and instruction cache invalidation
     *engine_p++ = I_CACHE(HIT_WRITE_BACK_D, A_OFFSET(ori_placeholder_address), REG_K1);
     *engine_p++ = I_CACHE(HIT_INVALIDATE_I, A_OFFSET(ori_placeholder_address), REG_K1);
+
+    // Diagnostic: clear the write watchpoint after the first relocation trap.
+    if (diagnostic_one_shot) {
+        *engine_p++ = I_MTC0(REG_ZERO, C0_REG_WATCH_LO);
+    }
 
     // Load address base and execute created instruction
     *engine_p++ = I_LUI(REG_K0, A_BASE(RELOCATED_EXCEPTION_HANDLER_ADDRESS));
