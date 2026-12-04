@@ -24,6 +24,9 @@ bool cheat_menu_available (const char *rom_path);
 /** Open the list for the game being shown (menu->load). */
 void cheat_menu_open (menu_t *menu);
 
+/** Open the cheat list belonging to the selected 64DD disk. */
+void cheat_menu_open_disk (menu_t *menu);
+
 /** While the list shows it has the controls: true if it took this frame's. */
 bool cheat_menu_process (menu_t *menu);
 

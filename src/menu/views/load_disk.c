@@ -1,5 +1,6 @@
 #include "../cart_load.h"
 #include "../cheat_ready.h"
+#include "../cheat_menu.h"
 #include "../datel_codes.h"
 #include <stdlib.h>
 #include "../disk_info.h"
@@ -14,6 +15,7 @@
 #include "../play_stats.h"
 #include <stdio.h>
 #include <string.h>
+#include <libcart/cart.h>
 
 #define DISK_SLOTS_MAX 3 // Maximum number of disk slots supported (excluding the primary disk)
 
@@ -56,6 +58,15 @@ static void pair_disk (menu_t *menu, void *arg) {
     dd_pair_pick(menu, path_get(menu->load.disk_slots.primary.disk_path));
 }
 
+static void select_disk_cheats (menu_t *menu, void *arg) {
+    const char *path = path_get(menu->load.disk_slots.primary.disk_path);
+    if (cheat_menu_available(path)) {
+        cheat_menu_open_disk(menu);
+    } else {
+        menu_show_error(menu, "No cheat list found for this disk");
+    }
+}
+
 static bool alone_warning = false;     // an expansion disk about to start without its cartridge (dd_pair_needs())
 
 // Options: the disk without its cartridge (also L); an expansion disk warns first.
@@ -71,6 +82,7 @@ static void play_disk_alone (menu_t *menu, void *arg) {
 
 static component_context_menu_t options_context_menu = { .list = {
     { .text = "Pair with a cartridge...", .action = pair_disk },
+    { .text = "Select disk cheats...", .action = select_disk_cheats },
     { .text = "Play the disk alone", .action = play_disk_alone },
     { .text = "Add to favorites", .action = add_favorite },
     COMPONENT_CONTEXT_MENU_LIST_END,
@@ -105,6 +117,7 @@ static bool z_pressed (void) {
 }
 
 static void process (menu_t *menu) {
+    if (cheat_menu_process(menu)) return;
     if (dd_pair_process(menu)) {    // the cartridge list has the controls while it shows
         if (dd_pair_take_change()) {
             use_paired_cart(menu);
@@ -375,6 +388,7 @@ static void draw (menu_t *menu, surface_t *d) {
         }
     }
 
+    cheat_menu_draw();
     rdpq_detach_show();
 }
 
@@ -392,8 +406,50 @@ static void draw_progress (float progress) {
     }
 }
 
+/* The selector is specific to our patched Japanese F-Zero X disk and cart.
+ * Its configuration uses unused cart padding in SDRAM, never the SD file. */
+/* Returns 0 for another disk, 1 for a match, -1 for an unsupported match. */
+static int fzero_selectable_disk (menu_t *menu) {
+    if (memcmp(menu->load.disk_slots.primary.disk_info.id, "EFZJ", 4) != 0) return 0;
+    static const struct { long offset; uint32_t word; } signature[] = {
+        { 0xA9CE40, 0x081D1EBB }, { 0xA9D610, 0x081CD0B4 },
+        { 0xACE73C, 0x081D1EAC }, { 0xAEFDB0, 0x3C0E802D },
+        { 0xAEFDEC, 0x3C0EA460 }, { 0xAF1A90, 0xAC8F0228 },
+        { 0xA9CD50, 0x3C0E8077 }, { 0xADC5D0, 0x3C0E8077 },
+        { 0xAFE8F0, 0x11E0027F }, { 0xAFF2F0, 0x081BD4C6 },
+    };
+    FILE *disk = fopen(path_get(menu->load.disk_slots.primary.disk_path), "rb");
+    if (!disk) return 0;
+    bool ok = fseek(disk, 0, SEEK_END) == 0 && ftell(disk) == 64931840;
+    bool recognized = false;
+    for (size_t i = 0; ok && i < sizeof(signature) / sizeof(signature[0]); ++i) {
+        uint8_t b[4];
+        if (fseek(disk, signature[i].offset, SEEK_SET) != 0 || fread(b, 1, 4, disk) != 4) {
+            ok = false;
+        } else {
+            uint32_t word = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                            ((uint32_t)b[2] << 8) | b[3];
+            ok = word == signature[i].word;
+            if (i == 0 && ok) recognized = true;
+        }
+    }
+    fclose(disk);
+    if (!recognized) return 0;
+    if (!ok || cart_type != CART_SC || !is_memory_expanded()) return -1;
+
+    FILE *cart = fopen(path_get(menu->load.rom_path), "rb");
+    if (!cart) return -1;
+    bool cart_ok = fseek(cart, 0, SEEK_END) == 0 && ftell(cart) == 0x1000000;
+    fclose(cart);
+    if (!cart_ok || io_read(0x10000000) != 0x80371240 ||
+        io_read(0x10000010) != 0x4D3E622E || io_read(0x10000014) != 0x9B828B4E ||
+        io_read(0x10FFFFFC) != 0xFFFFFFFF) return -1;
+    return 1;
+}
+
 static void load (menu_t *menu) {
     cart_load_err_t err;
+    bool fzero_selector = false;
 
     if (menu->load.rom_path && menu->load.combined_disk_rom) {
         err = cart_load_n64_rom_and_save(menu, draw_progress, NULL);
@@ -401,6 +457,12 @@ static void load (menu_t *menu) {
             menu_show_error(menu, cart_load_convert_error_message(err));
             return;
         }
+        int selector_status = fzero_selectable_disk(menu);
+        if (selector_status < 0) {
+            menu_show_error(menu, "Selectable F-Zero disk or Japanese cartridge is not supported");
+            return;
+        }
+        fzero_selector = selector_status > 0;
     }
 
     err = cart_load_64dd_ipl_and_disks(menu, draw_progress);
@@ -424,7 +486,17 @@ static void load (menu_t *menu) {
         }
         // Experimental native 64DD cheat support
         menu->boot_params->cheat_list = NULL;
-        if (is_memory_expanded() && menu->load.rom_info.settings.cheats_enabled) {
+        if (fzero_selector) {
+            /* Each named disk-list entry has one private selector marker. */
+            cheat_ready_load(path_get(menu->load.disk_slots.primary.disk_path));
+            cheat_file_code_t *codes = get_cheat_codes();
+            uint32_t mask = 0;
+            for (int i = 0; i < MAX_CHEAT_CODES; ++i) {
+                if (codes[i].enabled && codes[i].address == 0x7E464458 &&
+                    (codes[i].value == 1 || codes[i].value == 2)) mask |= codes[i].value;
+            }
+            io_write(0x10FFFFFC, 0xFFFFFFFFu ^ mask);
+        } else if (is_memory_expanded() && menu->load.rom_info.settings.cheats_enabled) {
             cheat_ready_load(path_get(menu->load.rom_path));
             uint32_t tmp_cheats[MAX_CHEAT_CODE_ARRAYLIST_SIZE];
             size_t count = generate_enabled_cheats_array(get_cheat_codes(), tmp_cheats);

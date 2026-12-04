@@ -33,6 +33,7 @@
 static bool showing = false;
 static bool warning = false;        /* "Cheats need the Expansion Pak" is up, before the list */
 static bool changed = false;
+static bool disk_list = false;
 static char file_path[256];
 static char *text = NULL;           /* the file as read, one line each, '\0' at each line end */
 static char **lines = NULL;         /* each line's start */
@@ -173,9 +174,8 @@ static int on_count (void) {
     return n;
 }
 
-void cheat_menu_open (menu_t *menu) {
+static void open_list (menu_t *menu, const char *rom, bool disk) {
     forget();
-    const char *rom = path_get(menu->load.rom_path);
     if (!path_with(rom, "datel", file_path, sizeof(file_path)) && !path_with(rom, "datel.txt", file_path, sizeof(file_path))) {
         return;
     }
@@ -189,10 +189,21 @@ void cheat_menu_open (menu_t *menu) {
         return;
     }
     showing = true;
+    disk_list = disk;
     warning = !is_memory_expanded();    /* say so first, as a 64DD disk without its cartridge does */
     changed = false;
     row = 0;
     first_row = 0;
+}
+
+void cheat_menu_open (menu_t *menu) {
+    if (menu->load.rom_path) open_list(menu, path_get(menu->load.rom_path), false);
+}
+
+void cheat_menu_open_disk (menu_t *menu) {
+    if (menu->load.disk_slots.primary.disk_path) {
+        open_list(menu, path_get(menu->load.disk_slots.primary.disk_path), true);
+    }
 }
 
 static void close_list (menu_t *menu) {
@@ -205,10 +216,12 @@ static void close_list (menu_t *menu) {
         }
         cheat_ready_forget();   /* read again when the game starts */
         /* Any cheat on: Use Cheats on (it needs the Expansion Pak); none: off. */
-        bool want = on_count() > 0 && is_memory_expanded();
-        if (menu->load.rom_info.settings.cheats_enabled != want) {
-            rom_config_setting_set_cheats(menu->load.rom_path, &menu->load.rom_info, want);
-            menu->browser.reload = true;
+        if (!disk_list) {
+            bool want = on_count() > 0 && is_memory_expanded();
+            if (menu->load.rom_info.settings.cheats_enabled != want) {
+                rom_config_setting_set_cheats(menu->load.rom_path, &menu->load.rom_info, want);
+                menu->browser.reload = true;
+            }
         }
     }
     forget();
