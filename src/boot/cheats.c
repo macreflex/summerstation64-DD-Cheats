@@ -117,7 +117,7 @@ static bool cheats_patch_ipl3 (cic_type_t cic_type, io32_t *target) {
     }
 
     if (test_instruction != I_JR(REG_T1)) {
-        return false;
+        return true;
     }
 
     switch (cic_type) {
@@ -236,14 +236,15 @@ static bool cheats_install_fzx_stage2(cic_type_t cic_type) {
         fzx_emit_load32(&s, REG_T1, expected[i]);
         fail[nfail++] = s++; *s++ = I_NOP();
     }
-    // osInitialize copies this preamble to its exception vectors. It will
-    // install the disk-specific hook itself, without a CPU watchpoint.
-    fzx_emit_load32(&s, REG_T1, I_J(FZX_STAGE2_ENGINE));
-    *s++ = 0x1000FFFFu; // Diagnostic: loop here if handover checks pass.
-    *s++ = I_NOP();
-    *s++ = I_CACHE(HIT_WRITE_BACK_D, 0, REG_T0);
-    *s++ = I_CACHE(HIT_INVALIDATE_I, 0, REG_T0);
+    // Diagnostic only: blank VI output and stop after all handover checks pass.
+    // A signature mismatch branches to resume without touching VI or disk RAM.
+    *s++ = I_LUI(REG_T0, 0xA440);
+    *s++ = I_SW(REG_ZERO, 0, REG_T0);
     *s++ = 0x0000000Fu; // sync
+    *s++ = 0x1000FFFFu; // deliberate self-loop
+    *s++ = I_NOP();
+    *s++ = I_NOP();
+    *s++ = I_NOP();
 
     uint32_t *resume = s;
     // Restore displaced instructions and continue original LeoBootGame.
